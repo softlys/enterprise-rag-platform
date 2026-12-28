@@ -88,3 +88,36 @@ def test_archive_and_content_mismatch():
             archive.writestr(path, b"secret")
     with pytest.raises(InvalidFile):
         validate("infected.docx", "", data.getvalue())
+
+
+def test_slide_relationship_order_and_table_text():
+    deck = Presentation()
+    first = deck.slides.add_slide(deck.slide_layouts[0])
+    first.shapes.title.text = "Originally first"
+    second = deck.slides.add_slide(deck.slide_layouts[6])
+    second.shapes.add_table(1, 1, 0, 0, 500, 500).table.cell(0, 0).text = "Service owner"
+    # Reordering a slide does not rename its underlying XML part.
+    order = deck.slides._sldIdLst
+    order.insert(0, order[-1])
+    chunks, props = parse("review.pptx", save(deck), Split())
+    assert props["slides"] == 2
+    assert [(p.page, p.text) for p in chunks] == [(1, "Service owner"), (2, "Originally first")]
+
+
+@pytest.mark.parametrize("unsafe", ["external", "doctype"])
+def test_slide_references_are_local_and_xml_is_restricted(unsafe):
+    deck = Presentation()
+    deck.slides.add_slide(deck.slide_layouts[0]).shapes.title.text = "Safety"
+    modified = BytesIO()
+    with ZipFile(BytesIO(save(deck))) as original, ZipFile(modified, "w") as archive:
+        for path in original.namelist():
+            contents = original.read(path)
+            if unsafe == "external" and path.endswith("/presentation.xml.rels"):
+                contents = contents.replace(
+                    b'Target="slides/', b'TargetMode="External" Target="slides/'
+                )
+            if unsafe == "doctype" and path.endswith("/slide1.xml"):
+                contents = b"<!DOCTYPE slide><slide/>"
+            archive.writestr(path, contents)
+    with pytest.raises(InvalidFile, match="Invalid slide"):
+        parse("slides.pptx", modified.getvalue(), Split())

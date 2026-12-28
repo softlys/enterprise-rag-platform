@@ -20,6 +20,8 @@ File type, structure and expansion checks reduce parser risks. Run workers with 
 
 ## Deployment checklist
 
+The default runtime extracts presentation text from local Office XML parts with `defusedxml`. It never opens embedded images. The test suite creates synthetic decks with `python-pptx`, which pulls in Pillow as a development dependency. Keep test environments separate from ingestion services and check [the Pillow advisory](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9) before extending image handling. The CI package audit covers the default runtime. Audit the optional ML environment separately when enabling it.
+
 - [ ] Keep the initial setup private. Set a random `SETUP_TOKEN` before first launch and clear it after enrollment.
 - [ ] Use TLS with `COOKIE_SECURE=true`. Restrict allowed origins. Keep database, Redis, dashboards, metrics, admin paths and API docs away from public ingress.
 - [ ] Apply request and connection limits at the edge. The browser proxy can cause multiple clients to share a peer-IP limit.

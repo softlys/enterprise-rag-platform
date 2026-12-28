@@ -90,6 +90,44 @@ def clean(text: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", re.sub(r"[ \t]+", " ", text)).strip()
 
 
+def slide_text(buffer: io.BytesIO, properties: dict[str, Any]) -> Iterator[Section]:
+    """Resolve slide order from OOXML relationships. Never open embedded media."""
+    from xml.etree.ElementTree import ParseError
+
+    from defusedxml.common import DefusedXmlException
+    from defusedxml.ElementTree import fromstring
+
+    rel_id = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+    try:
+        with zipfile.ZipFile(buffer) as archive:
+            deck = fromstring(archive.read("ppt/presentation.xml"), forbid_dtd=True)
+            rels = fromstring(archive.read("ppt/_rels/presentation.xml.rels"), forbid_dtd=True)
+            targets = {
+                rel.attrib["Id"]: rel.attrib["Target"].removeprefix("/ppt/")
+                for rel in rels
+                if rel.get("Type", "").endswith("/slide")
+                and rel.get("TargetMode", "Internal") == "Internal"
+            }
+            slides = deck.findall("./{*}sldIdLst/{*}sldId")
+            properties["slides"] = len(slides)
+            seen = set()
+            for page, slide in enumerate(slides, 1):
+                target = targets[slide.attrib[rel_id]]
+                if not re.fullmatch(r"slides/[A-Za-z0-9_-]+\.xml", target) or target in seen:
+                    raise InvalidFile("Invalid or repeated slide reference")
+                seen.add(target)
+                root = fromstring(archive.read("ppt/" + target), forbid_dtd=True)
+                # Paragraphs include text in grouped shapes and table cells. Keep
+                # adjacent formatting runs together, preserving source slide order.
+                lines = [
+                    "".join(run.text or "" for run in para.findall(".//{*}t"))
+                    for para in root.findall(".//{*}p")
+                ]
+                yield Section("\n".join(filter(None, lines)), f"Slide {page}", page)
+    except (KeyError, DefusedXmlException, ParseError) as error:
+        raise InvalidFile("Invalid slide relationships or unsafe XML") from error
+
+
 def sections(kind: str, data: bytes, properties: dict[str, Any]) -> Iterator[Section]:
     buffer = io.BytesIO(data)
     if kind == "pdf":
@@ -127,18 +165,7 @@ def sections(kind: str, data: bytes, properties: dict[str, Any]) -> Iterator[Sec
         if pending:
             yield Section("\n\n".join(pending), label)
     elif kind == "pptx":
-        from pptx import Presentation
-
-        deck = Presentation(buffer)
-        properties.update(slides=len(deck.slides))
-        for i, slide in enumerate(deck.slides, 1):
-            lines = []
-            for shape in slide.shapes:
-                if shape.has_text_frame:
-                    lines.append(shape.text)
-                elif shape.has_table:
-                    lines.extend(" | ".join(c.text for c in row.cells) for row in shape.table.rows)
-            yield Section("\n".join(lines), f"Slide {i}", i)
+        yield from slide_text(buffer, properties)
     elif kind == "xlsx":
         import openpyxl
 

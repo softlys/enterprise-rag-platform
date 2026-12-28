@@ -93,3 +93,23 @@ def test_bounded_context_and_abstention():
     packet = generation.prepare("Registry", [], [{"excerpt": "a" * 100000}], "v2")
     assert len(packet.body().encode()) < settings.llm_context_tokens
     assert generation.Extractive().answer(packet) == generation.ABSTAIN
+
+
+@pytest.mark.parametrize("reason", ["truncated", "oversized"])
+def test_provider_does_not_finalize_a_partial_or_unbounded_answer(monkeypatch, reason):
+    @contextmanager
+    def stream(method, url, **kwargs):
+        fragment = "Evidence [1]" if reason == "truncated" else "Line [1]\n" * 8000
+        payload = json.dumps({"choices": [{"delta": {"content": fragment}}]})
+        yield httpx.Response(
+            200, request=httpx.Request("POST", url), text=f"data: {payload}\r\n\r\n"
+        )
+
+    monkeypatch.setattr(httpx, "stream", stream)
+    monkeypatch.setattr(settings, "llm_provider", "openai")
+    monkeypatch.setattr(settings, "llm_url", "http://test/v1")
+    packet = generation.prepare("What happened?", [], [{"excerpt": "Evidence"}], "v1")
+    with pytest.raises(embeddings.ProviderError, match="Generation failed") as raised:
+        list(generation.generate(packet, {}))
+    expected = "end marker" if reason == "truncated" else "limit exceeded"
+    assert expected in str(raised.value.__cause__)

@@ -108,6 +108,25 @@ class Extractive:
 
 
 class Completions:
+    @staticmethod
+    def lines(response: httpx.Response) -> Iterator[bytes]:
+        """Bound the wire payload before decoding or accumulating unfinished lines."""
+        partial = bytearray()
+        received = 0
+        deadline = perf_counter() + 180
+        for part in response.iter_bytes():
+            received += len(part)
+            if received > 16 * 1024**2 or perf_counter() > deadline:
+                raise ProviderError("Generation stream exceeded its budget")
+            partial.extend(part)
+            while (end := partial.find(b"\n")) >= 0:
+                line = bytes(partial[:end]).strip()
+                del partial[: end + 1]
+                if line.startswith(b"data:"):
+                    yield line[5:].strip()
+            if len(partial) > 1024**2:
+                raise ProviderError("Generation event too large")
+
     def generate(self, packet: Packet) -> Iterator[str]:
         body = {
             "model": settings.llm_model,
@@ -127,11 +146,10 @@ class Completions:
             timeout=httpx.Timeout(90, connect=10),
         ) as response:
             response.raise_for_status()
-            for line in response.iter_lines():
-                if not line.startswith("data:"):
+            for payload in self.lines(response):
+                if not payload:
                     continue
-                payload = line[5:].strip()
-                if payload == "[DONE]":
+                if payload == b"[DONE]":
                     return
                 item = json.loads(payload)
                 if "error" in item:
@@ -140,6 +158,7 @@ class Completions:
                     fragment = choice.get("delta", {}).get("content")
                     if fragment:
                         yield fragment
+            raise ProviderError("Provider closed the stream before the end marker")
 
 
 def generate(packet: Packet, diagnostics: dict[str, Any]) -> Iterator[str]:
@@ -158,10 +177,12 @@ def generate(packet: Packet, diagnostics: dict[str, Any]) -> Iterator[str]:
                 yield fragment
         else:
             pending = ""
+            received = 0
             for fragment in generator.generate(packet):
-                pending += fragment
-                if len(pending) > 65536:
+                received += len(fragment)
+                if received > 65536:
                     raise ProviderError("Generation limit exceeded")
+                pending += fragment
                 while "\n" in pending:
                     line, pending = pending.split("\n", 1)
                     if valid_claim(line, len(packet.sources)):

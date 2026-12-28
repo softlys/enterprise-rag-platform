@@ -1,0 +1,189 @@
+name: evidence
+
+x-app: &app
+  profiles: [development, production]
+  image: evidence-api:local
+  build:
+    context: ./backend
+    args: {ML: "${ML:-0}"}
+  entrypoint: ["python", "/opt/launch.py"]
+  environment:
+    REDIS_URL: redis://redis:6379/0
+    S3_ENDPOINT: http://store:8333
+    S3_ACCESS_KEY: documents
+    S3_BUCKET: documents
+    FRONTEND_ORIGINS: ${FRONTEND_ORIGINS:-http://localhost:3200}
+    SETUP_TOKEN: ${SETUP_TOKEN:-}
+    UPLOAD_MB: ${UPLOAD_MB:-20}
+    REQUESTS_PER_MINUTE: ${REQUESTS_PER_MINUTE:-180}
+    EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-hash}
+    EMBEDDING_MODEL: ${EMBEDDING_MODEL:-hash-v1}
+    EMBEDDING_DIM: ${EMBEDDING_DIM:-384}
+    EMBEDDING_URL: ${EMBEDDING_URL:-}
+    EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+    RERANKER_MODEL: ${RERANKER_MODEL:-}
+    LLM_PROVIDER: ${LLM_PROVIDER:-extractive}
+    LLM_MODEL: ${LLM_MODEL:-}
+    LLM_URL: ${LLM_URL:-}
+    LLM_API_KEY: ${LLM_API_KEY:-}
+    LLM_CONTEXT_TOKENS: ${LLM_CONTEXT_TOKENS:-8192}
+    LLM_COMPLETION_TOKENS: ${LLM_COMPLETION_TOKENS:-512}
+    LLM_TEMPERATURE: ${LLM_TEMPERATURE:-0.1}
+    OCR_LANGUAGE: ${OCR_LANGUAGE:-}
+  volumes:
+    - ./ops/launch.py:/opt/launch.py:ro
+    - db-auth:/run/db:ro
+    - s3-auth:/run/s3:ro
+
+services:
+  initialize:
+    profiles: [development, production]
+    image: python:3.12-alpine
+    command: ["python", "/opt/initialize.py"]
+    network_mode: none
+    volumes:
+      - ./ops/initialize.py:/opt/initialize.py:ro
+      - db-auth:/run/db
+      - db-root:/run/root
+      - grafana-auth:/run/dash
+      - s3-auth:/run/s3
+
+  db:
+    profiles: [development, production]
+    image: pgvector/pgvector:0.8.7-pg16
+    restart: unless-stopped
+    depends_on:
+      initialize: {condition: service_completed_successfully}
+    environment:
+      POSTGRES_DB: evidence
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD_FILE: /run/root/password
+    volumes:
+      - db-auth:/run/db:ro
+      - db-root:/run/root:ro
+      - ./ops/database.sh:/docker-entrypoint-initdb.d/10-app.sh:ro
+      - database:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "evidence", "-d", "evidence"]
+      interval: 3s
+      timeout: 4s
+      retries: 25
+
+  redis:
+    profiles: [development, production]
+    image: redis:7.4.12
+    command: ["redis-server", "--appendonly", "yes"]
+    restart: unless-stopped
+    volumes:
+      - cache:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  store:
+    profiles: [development, production]
+    image: chrislusf/seaweedfs:4.59
+    restart: unless-stopped
+    depends_on:
+      initialize: {condition: service_completed_successfully}
+    command: ["server", "-dir=/data", "-ip=store", "-ip.bind=0.0.0.0", "-s3", "-s3.config=/run/s3/identity.json", "-volume.max=5"]
+    volumes:
+      - s3-auth:/run/s3:ro
+      - objects:/data
+
+  migrate:
+    <<: *app
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      db: {condition: service_healthy}
+    healthcheck:
+      disable: true
+
+  api:
+    <<: *app
+    restart: unless-stopped
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8200", "--no-access-log"]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      redis: {condition: service_healthy}
+      store: {condition: service_started}
+    ports: ["127.0.0.1:8200:8200"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8200/ready',timeout=4)"]
+      interval: 5s
+      timeout: 6s
+      start_period: 60s
+      retries: 12
+
+  worker:
+    <<: *app
+    restart: unless-stopped
+    stop_grace_period: 90s
+    command: ["python", "-m", "app.worker"]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      redis: {condition: service_healthy}
+      store: {condition: service_started}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:9200/metrics',timeout=4)"]
+      interval: 10s
+      timeout: 6s
+      start_period: 60s
+      retries: 8
+
+  web:
+    profiles: [development, production]
+    build: ./frontend
+    restart: unless-stopped
+    environment:
+      API_ORIGIN: http://api:8200
+      COOKIE_SECURE: "${COOKIE_SECURE:-false}"
+    depends_on:
+      api: {condition: service_healthy}
+    ports: ["127.0.0.1:3200:3200"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3200/').then(r=>process.exit(r.ok?0:1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  prometheus:
+    profiles: [development, production]
+    image: prom/prometheus:v3.17.0
+    restart: unless-stopped
+    ports: ["127.0.0.1:9092:9090"]
+    volumes:
+      - ./ops/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./ops/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - telemetry:/prometheus
+
+  grafana:
+    profiles: [development, production]
+    image: grafana/grafana:13.4.1
+    restart: unless-stopped
+    depends_on:
+      initialize: {condition: service_completed_successfully}
+      prometheus: {condition: service_started}
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/dash/password
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+    ports: ["127.0.0.1:3201:3000"]
+    volumes:
+      - grafana-auth:/run/dash:ro
+      - ./ops/provisioning:/etc/grafana/provisioning:ro
+      - ./ops/dashboards:/var/lib/dashboards:ro
+      - grafana:/var/lib/grafana
+
+volumes:
+  db-auth:
+  db-root:
+  grafana-auth:
+  database:
+  cache:
+  grafana:
+  telemetry:
+  objects:
+  s3-auth:

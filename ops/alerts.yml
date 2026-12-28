@@ -1,0 +1,31 @@
+groups:
+  - name: retrieval
+    rules:
+      - alert: ScrapeFailed
+        expr: up == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Inspect service readiness and the Prometheus target list."
+      - alert: WorkerFailures
+        expr: sum(increase(rag_failed_jobs_total[10m])) > 2
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Check document status history and worker storage access."
+      - alert: ProviderErrors
+        expr: sum(increase(rag_llm_errors_total[5m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Inspect provider connectivity and timeouts."
+      - alert: RetrievalSlow
+        expr: histogram_quantile(0.95, sum by (le) (rate(rag_retrieval_seconds_bucket[5m]))) > 2
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "P95 retrieval exceeds two seconds. Inspect corpus size and reranking."

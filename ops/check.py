@@ -19,9 +19,7 @@ def main() -> None:
     assert json.loads(fetch(base + "3201/api/health"))["database"] == "ok"
     expected = {"api", "worker"}
     for _ in range(24):
-        targets = json.loads(fetch(base + "9092/api/v1/targets"))["data"][
-            "activeTargets"
-        ]
+        targets = json.loads(fetch(base + "9092/api/v1/targets"))["data"]["activeTargets"]
         healthy = {t["labels"]["job"] for t in targets if t["health"] == "up"}
         if expected <= healthy:
             print("API, web, Grafana and Prometheus scrape checks passed.")
